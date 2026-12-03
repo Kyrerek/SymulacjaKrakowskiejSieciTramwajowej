@@ -356,11 +356,14 @@ class TramMotion:
             tram.trip_offset = route_offset
             tram.trip_seg = 0
 
-            # Peron początkowy kursu zajęty przez cały postój przed odjazdem.
+            # Na torze postojowym pętli (LAYOVER) tramwaj nie blokuje peronu dla przyjeżdżających
+            # pojazdów; na peron odjazdowy (first_lock) wjeżdża dopiero tuż przed odjazdem.
             first_lock = first.stop.lock or first.stop.init_simpy(self.env)
-            # Status LAYOVER obowiązuje tylko wtedy, gdy tramwaj rzeczywiście czeka na
-            # planowany odjazd (self.current_time < first.departure). Jeśli opóźnienie
-            # pochłonęło całą przerwę na pętli, tramwaj rusza od razu bez postoju LAYOVER.
+            board_at = first.departure - timedelta(seconds=BOARD_BEFORE_DEPARTURE_S)
+            if self.current_time < board_at:
+                tram.set_static(first.stop, TramStatus.LAYOVER)
+                yield from self._wait_until(board_at)
+
             if first_lock.count > 0:
                 tram.set_static(first.stop, TramStatus.WAIT)
             elif first.departure > self.current_time:
@@ -373,7 +376,6 @@ class TramMotion:
 
             if tram.passengers is not None:
                 # Wsiadanie na przystanku początkowym kursu tuż przed odjazdem.
-                yield from self._wait_until(first.departure - timedelta(seconds=BOARD_BEFORE_DEPARTURE_S))
                 tram.set_static(first.stop, TramStatus.DWEL)
                 yield self.env.timeout(tram.dwell_delay(self.current_time, first.stop))
                 if first.departure > self.current_time:

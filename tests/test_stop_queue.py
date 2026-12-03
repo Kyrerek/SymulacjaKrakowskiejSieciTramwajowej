@@ -121,3 +121,45 @@ def test_opposite_direction_tracks_do_not_block_each_other():
 
     samples = TramMotion(start_dt, stop_dt, target_time_step=5).run_trams([t_north, t_south])
     assert all(s.status != TramStatus.WAIT for s in samples)
+
+
+def test_layover_on_loop_does_not_block_arriving_tram():
+    """Tramwaj stojący długo na pętli (LAYOVER) nie blokuje przyjazdu kolejnego tramwaju."""
+    from schedule import ScheduledStop, ScheduledTrip
+
+    t0 = datetime(2026, 10, 27, 12, 0, 0)
+    a = _make_stop("A", lat=50.000, lon=20.000)
+    loop = _make_stop("LOOP", lat=50.002, lon=20.000)
+    a.add_roads([StopRoad(a, loop, [Point(a.lat, a.lon), Point(loop.lat, loop.lon)], delay=lambda t: 30.0)])
+    loop.add_roads([StopRoad(loop, a, [Point(loop.lat, loop.lon), Point(a.lat, a.lon)], delay=lambda t: 30.0)])
+
+    # Tramwaj 1 przyjeżdża na LOOP o 12:01 i czeka na kolejny odjazd aż do 12:20 (LAYOVER 19 min)
+    t1_trip1 = ScheduledTrip("t1_1", "16", "0", "LOOP", [
+        ScheduledStop(a, t0 + timedelta(seconds=20), t0 + timedelta(seconds=20)),
+        ScheduledStop(loop, t0 + timedelta(seconds=60), t0 + timedelta(seconds=60)),
+    ])
+    t1_trip2 = ScheduledTrip("t1_2", "16", "1", "A", [
+        ScheduledStop(loop, t0 + timedelta(minutes=20), t0 + timedelta(minutes=20)),
+        ScheduledStop(a, t0 + timedelta(minutes=22), t0 + timedelta(minutes=22)),
+    ])
+    # Tramwaj 2 rusza minutę później i kończy na LOOP o ~12:02 - nie może czekać 18 minut na peron
+    t2_trip1 = ScheduledTrip("t2_1", "17", "0", "LOOP", [
+        ScheduledStop(a, t0 + timedelta(seconds=80), t0 + timedelta(seconds=80)),
+        ScheduledStop(loop, t0 + timedelta(seconds=120), t0 + timedelta(seconds=120)),
+    ])
+    t2_trip2 = ScheduledTrip("t2_2", "17", "1", "A", [
+        ScheduledStop(loop, t0 + timedelta(minutes=25), t0 + timedelta(minutes=25)),
+        ScheduledStop(a, t0 + timedelta(minutes=27), t0 + timedelta(minutes=27)),
+    ])
+
+    tram1 = Tram("b1", [a, loop, loop, a], t0, 1, "B1", delay=lambda t, s: 10.0, schedule=[t1_trip1, t1_trip2])
+    tram2 = Tram("b2", [a, loop, loop, a], t0, 1, "B2", delay=lambda t, s: 10.0, schedule=[t2_trip1, t2_trip2])
+
+    samples = TramMotion(t0, t0 + timedelta(minutes=10), target_time_step=5).run_trams([tram1, tram2])
+    # O 12:03 oba tramwaje powinny już spokojnie stać na pętli w LAYOVER (bez WAIT)
+    ts = t0 + timedelta(minutes=3)
+    s1 = next(s for s in samples if s.tram_id == "b1" and s.timestamp == ts)
+    s2 = next(s for s in samples if s.tram_id == "b2" and s.timestamp == ts)
+    assert s1.status == TramStatus.LAYOVER
+    assert s2.status == TramStatus.LAYOVER and abs(s2.lat - loop.lat) < 1e-6
+

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import tarfile
 import zipfile
@@ -30,6 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
+import numpy as np
 import pandas as pd
 from google.transit import gtfs_realtime_pb2 as rt
 
@@ -140,6 +142,7 @@ class StaticSchedule:
     stop_times: pd.DataFrame   # trip_id, stop_sequence, stop_id, arrival_s, departure_s
     trips: pd.DataFrame        # trip_id, route_short_name, direction_id, block_id, shape_id
     version: str = ""
+    stops: pd.DataFrame | None = None  # stop_id, stop_lat, stop_lon
 
 
 def _read_member(path, name: str, usecols=None) -> pd.DataFrame:
@@ -171,7 +174,13 @@ def load_static(path) -> StaticSchedule:
         version = _read_member(path, "feed_info.txt")["feed_version"].iloc[0]
     except Exception:
         version = ""
-    return StaticSchedule(st, trips[keep], str(version))
+    try:
+        stops = _read_member(path, "stops.txt", ["stop_id", "stop_lat", "stop_lon"])
+        stops["stop_lat"] = stops["stop_lat"].astype(float)
+        stops["stop_lon"] = stops["stop_lon"].astype(float)
+    except Exception:
+        stops = None
+    return StaticSchedule(st, trips[keep], str(version), stops)
 
 
 _SNAP = re.compile(r"(\d{4}-\d{2}-\d{2})_(\d{6})")
@@ -236,6 +245,108 @@ def check_static_match(vp: pd.DataFrame, static: StaticSchedule) -> dict:
             "ok": bool(trip_cov >= 0.9 and agree >= 0.95), "static_version": static.version}
 
 
+_TERMINAL_RADIUS_M = 350.0
+_TERMINAL_STILL_M = 20.0
+_TERMINAL_STILL_S = 25.0
+_LAT_TO_M = 111_320.0
+_LON_TO_M = 111_320.0 * math.cos(math.radians(50.06))
+
+
+def _dist_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    return math.hypot((lon2 - lon1) * _LON_TO_M, (lat2 - lat1) * _LAT_TO_M)
+
+
+def _detect_terminal_arrivals(
+    vp: pd.DataFrame,
+    ev: pd.DataFrame,
+    static: StaticSchedule,
+    sample_s: float,
+) -> pd.Series:
+    """Szacuje rzeczywisty moment wjazdu na pętlę dla ostatniego przystanku kursu.
+
+    W krakowskim GTFS-RT pojazdy stojące na torze postojowym pętli często wysyłają
+    IN_TRANSIT_TO lub INCOMING_AT aż do podjechania na peron odjazdowy (STOPPED_AT).
+    """
+    term_mask = ev["is_terminal"] & ev["stop_match"].fillna(False)
+    if not term_mask.any():
+        return ev["arrival_ts"]
+
+    term_trips = set(ev.loc[term_mask, "trip_id"])
+    vp_t = vp[vp["trip_id"].isin(term_trips)].copy()
+    if vp_t.empty:
+        return ev["arrival_ts"]
+    vp_t["service_date"] = assign_service_date(vp_t, static)
+
+    # Czas odjazdu z poprzedniego przystanku jako dolne ograniczenie okna poszukiwań.
+    prev_deps = ev.set_index(["service_date", "trip_id", "vehicle_id", "stop_sequence"])["departure_ts"]
+    stops_ll: dict[str, tuple[float, float]] = {}
+    if static.stops is not None and not static.stops.empty:
+        stops_ll = {
+            str(r.stop_id): (float(r.stop_lat), float(r.stop_lon))
+            for r in static.stops.itertuples(index=False)
+        }
+
+    vp_groups = {
+        k: (
+            g["vehicle_ts"].to_numpy(),
+            g["status"].to_numpy(),
+            g["stop_id"].to_numpy(),
+            g["lat"].to_numpy(),
+            g["lon"].to_numpy(),
+        )
+        for k, g in vp_t.sort_values("vehicle_ts").groupby(["service_date", "trip_id", "vehicle_id"], sort=False)
+    }
+
+    updated = ev["arrival_ts"].copy()
+    for row_idx in ev.index[term_mask]:
+        row = ev.loc[row_idx]
+        sdate, tid, vid = row["service_date"], row["trip_id"], row["vehicle_id"]
+        prev_dep = prev_deps.get((sdate, tid, vid, int(row["stop_sequence"]) - 1))
+        if prev_dep is None:
+            continue
+        grp = vp_groups.get((sdate, tid, vid))
+        if grp is None:
+            continue
+
+        ts_arr, st_arr, sid_arr, lats, lons = grp
+        orig_arr = float(row["arrival_ts"])
+        stop_id = str(row["stop_id"])
+        sll = stops_ll.get(stop_id)
+
+        # Szukamy pierwszego INCOMING_AT na pętlę albo postoju GPS w jej pobliżu.
+        win = (ts_arr > float(prev_dep)) & (ts_arr <= orig_arr + sample_s / 2)
+        idxs = np.flatnonzero(win)
+        if len(idxs) == 0:
+            continue
+
+        best_ts: float | None = None
+        for i in idxs:
+            if st_arr[i] == "INCOMING_AT" and str(sid_arr[i]) == stop_id:
+                best_ts = float(ts_arr[i])
+                break
+
+        if sll is not None:
+            slat, slon = sll
+            for k, i in enumerate(idxs):
+                if _dist_m(float(lats[i]), float(lons[i]), slat, slon) > _TERMINAL_RADIUS_M:
+                    continue
+                for m in range(k + 1, len(idxs)):
+                    j = idxs[m]
+                    if ts_arr[j] - ts_arr[i] >= _TERMINAL_STILL_S:
+                        if _dist_m(float(lats[i]), float(lons[i]), float(lats[j]), float(lons[j])) <= _TERMINAL_STILL_M:
+                            cand = float(ts_arr[i])
+                            if best_ts is None or cand < best_ts:
+                                best_ts = cand
+                        break
+                if best_ts is not None and best_ts <= float(ts_arr[i]):
+                    break
+
+        if best_ts is not None:
+            updated.loc[row_idx] = min(orig_arr, best_ts - sample_s / 2)
+
+    return updated
+
+
 # ------------------------------------------------------- postoje i opóźnienia
 def build_stop_events(vp: pd.DataFrame, static: StaticSchedule | None = None,
                       sample_s: float = SAMPLE_S) -> pd.DataFrame:
@@ -256,6 +367,10 @@ def build_stop_events(vp: pd.DataFrame, static: StaticSchedule | None = None,
                                                 "departure_s": "sched_departure_s"})
         ev = ev.merge(sch, on=["trip_id", "stop_sequence"], how="left")
         ev["stop_match"] = ev["stop_id"] == ev["sched_stop_id"]
+        max_seq = static.stop_times.groupby("trip_id")["stop_sequence"].max()
+        ev["is_terminal"] = ev["stop_sequence"] == ev["trip_id"].map(max_seq)
+        ev["arrival_ts"] = _detect_terminal_arrivals(vp, ev, static, sample_s)
+        ev["dwell_s"] = ev["departure_ts"] - ev["arrival_ts"]
         ok = ev["stop_match"]
         ev["delay_arrival_s"] = (ev["arrival_ts"] - (ev["day_start_ts"] + ev["sched_arrival_s"])).where(ok)
         ev["delay_departure_s"] = (ev["departure_ts"] - (ev["day_start_ts"] + ev["sched_departure_s"])).where(ok)
@@ -269,7 +384,10 @@ def build_segment_observations(events: pd.DataFrame, max_travel_s: float = 1800)
     odpowiada StopRoad i odcinkom z osm_infrastructure.build_segments."""
     ev = events.sort_values(["service_date", "trip_id", "stop_sequence"]).reset_index(drop=True)
     grp = ev.groupby(["service_date", "trip_id"])
-    nxt = grp[["stop_sequence", "stop_id", "arrival_ts", "vehicle_id"]].shift(-1)
+    cols_to_shift = ["stop_sequence", "stop_id", "arrival_ts", "vehicle_id"]
+    if "is_terminal" in ev:
+        cols_to_shift.append("is_terminal")
+    nxt = grp[cols_to_shift].shift(-1)
     consecutive = (nxt["stop_sequence"] == ev["stop_sequence"] + 1) & (nxt["vehicle_id"] == ev["vehicle_id"])
     out = pd.DataFrame({
         "service_date": ev["service_date"], "trip_id": ev["trip_id"],
@@ -284,7 +402,15 @@ def build_segment_observations(events: pd.DataFrame, max_travel_s: float = 1800)
         nxt_sched = grp["sched_arrival_s"].shift(-1)[consecutive]
         out["planned_travel_s"] = nxt_sched - ev.loc[consecutive, "sched_departure_s"]
         out["extra_s"] = out["travel_s"] - out["planned_travel_s"]
-    out["valid"] = (out["travel_s"] > 0) & (out["travel_s"] < max_travel_s)
+    valid = (out["travel_s"] > 0) & (out["travel_s"] < max_travel_s)
+    if "planned_travel_s" in out:
+        plan = out["planned_travel_s"]
+        valid &= ~((plan > 0) & (out["travel_s"] > np.maximum(5.0 * plan, plan + 300.0)))
+        if "is_terminal" in nxt:
+            is_term = nxt["is_terminal"][consecutive].fillna(False)
+            cap = np.maximum(3.5 * plan, plan + 180.0)
+            valid &= ~(is_term & (plan > 0) & (out["travel_s"] > cap))
+    out["valid"] = valid
     return out.reset_index(drop=True)
 
 

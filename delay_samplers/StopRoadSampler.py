@@ -44,7 +44,9 @@ class StopRoadSampler:
             idx += 1
         
         mean, std = self.dists[idx]
-        return float(np.random.lognormal(mean=mean,sigma=std))
+        val = float(np.random.lognormal(mean=mean, sigma=std))
+        cap = float(np.exp(mean + 3.0 * min(std, 0.7)))
+        return min(val, cap)
 
     def print_metrics(self):
         print("=== WYNIKI KALIBRACJI ===")
@@ -63,7 +65,8 @@ class StopRoadSampler:
         X = times.reshape(-1,1)
         y = np.log(delays)
 
-        tree = DecisionTreeRegressor(max_leaf_nodes=dist_num,random_state=42)
+        min_leaf = 10 if len(times) >= 30 else (3 if len(times) >= 6 else 1)
+        tree = DecisionTreeRegressor(max_leaf_nodes=dist_num, min_samples_leaf=min_leaf, random_state=42)
         tree.fit(X, y)
 
         y_pred = tree.predict(X)
@@ -85,6 +88,10 @@ class StopRoadSampler:
                 idx += 1
             dist_data[idx].append(delay)
 
+        all_log = np.log([d for _, d in data]) if data else np.array([0.0])
+        fallback_mean = float(np.mean(all_log))
+        fallback_std = float(np.std(all_log, ddof=1)) if len(all_log) > 1 else 0.1
+
         dists = []
         
 
@@ -98,10 +105,10 @@ class StopRoadSampler:
             range_str = f"{start_h:.2f}h - {end_h:.2f}h ({bounds[i]:.0f}s - {bounds[i+1]:.0f}s)"
             
             if len(bucket) < 3:
-                dists.append((0.0, 0.1))
+                dists.append((fallback_mean, fallback_std))
                 bucket_evals.append({
                     "range": range_str, "count": len(bucket), 
-                    "mu": 0.0, "sigma": 0.1, "r2_dist": 0.0
+                    "mu": fallback_mean, "sigma": fallback_std, "r2_dist": 0.0
                 })
                 continue
                 

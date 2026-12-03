@@ -245,3 +245,69 @@ def test_parse_alerts_flags_test_entries(tmp_path):
     df = rd.parse_alerts(tmp_path)
 
     assert df.set_index("alert_id")["is_test"].to_dict() == {"alert0": True, "alert1": False}
+
+
+def test_terminal_loop_layover_does_not_inflate_last_segment(tmp_path):
+    """Postój na torze odstawczym pętli (INCOMING_AT / nieruchomy GPS) nie zawyża czasu przejazdu."""
+    base = START + 28800
+    incoming = rt.VehiclePosition.INCOMING_AT
+    # Przystanek A (50.06, 19.94) -> Pętla B (50.063, 19.94) ~330 m.
+    # Tramwaj rusza z A o t=10, dociera na pętlę o t=130 (INCOMING_AT) i stoi tam 12 min przed STOPPED_AT.
+    entries = [
+        ("V1", "T1", base + 0, STOPPED, 1, "A", 50.0600, 19.9400),
+        ("V1", "T1", base + 10, STOPPED, 1, "A", 50.0600, 19.9400),
+        ("V1", "T1", base + 60, TRANSIT, 1, "B", 50.0615, 19.9400),
+        ("V1", "T1", base + 130, incoming, 1, "B", 50.0628, 19.9400),
+        ("V1", "T1", base + 400, incoming, 1, "B", 50.0628, 19.9400),
+        ("V1", "T1", base + 850, STOPPED, 2, "B", 50.0630, 19.9400),
+    ]
+    for vid, trip, ts, status, seq, stop, lat, lon in entries:
+        f = rt.FeedMessage()
+        f.header.gtfs_realtime_version, f.header.timestamp = "2.0", int(ts)
+        e = f.entity.add()
+        e.id = "0"
+        v = e.vehicle
+        v.vehicle.id, v.trip.trip_id, v.timestamp = vid, trip, int(ts)
+        v.current_status, v.current_stop_sequence, v.stop_id = status, seq, stop
+        v.position.latitude, v.position.longitude = lat, lon
+        write_pb(tmp_path, int(ts) + 1, int(ts), f.SerializeToString())
+
+    vp = rd.parse_vehicle_positions(tmp_path)
+    static = rd.StaticSchedule(
+        stop_times=pd.DataFrame({
+            "trip_id": ["T1", "T1"],
+            "stop_sequence": [1, 2],
+            "stop_id": ["A", "B"],
+            "arrival_s": [28800, 28920],
+            "departure_s": [28800, 28920],
+        }),
+        trips=pd.DataFrame({"trip_id": ["T1"], "route_short_name": ["16"]}),
+        stops=pd.DataFrame({
+            "stop_id": ["A", "B"],
+            "stop_lat": [50.0600, 50.0630],
+            "stop_lon": [19.9400, 19.9400],
+        }),
+    )
+
+    ev = rd.build_stop_events(vp, static)
+    seg = rd.build_segment_observations(ev)
+
+    assert len(seg) == 1
+    assert bool(seg.iloc[0]["valid"])
+    # Zamiast ~830 s (do STOPPED_AT) wykrywa wjazd na pętlę ok. 110 s.
+    assert 90 <= seg.iloc[0]["travel_s"] <= 140
+
+
+def test_sampler_sparse_bucket_does_not_drop_to_one_second():
+    from datetime import datetime
+    from delay_samplers import StopRoadSampler
+
+    # 10 próbek ~120 s (w dzień) + 1 próbka 125 s wieczorem
+    data = [(30000 + i * 1000, 120.0 + (i % 3)) for i in range(10)] + [(80000.0, 125.0)]
+    sampler = StopRoadSampler()
+    sampler.fit(data, dist_num=5)
+
+    for bkt in sampler.metrics["buckets"]:
+        assert bkt["mu"] > 3.0  # nigdy nie spada do mu=0.0 (1 s)
+    pred = sampler.predict(datetime(2026, 10, 26, 22, 15))
+    assert pred > 30.0
