@@ -11,7 +11,7 @@ Kolor kropki zależy od wybranego trybu (przełącznik na mapie, działa bez prz
   Linia / Opóźnienie / Status / Napełnienie (to ostatnie tylko z symulacją pasażerów).
 
 Format danych (słownik JSON, zapisywany też w pliku symulacji), zwięzły - czasy jako różnice
-w pełnych sekundach od poprzedniego wpisu, współrzędne jako liczby całkowite (stopnie * 1e5):
+w sekundach (mogą być ułamkowe) od poprzedniego wpisu, współrzędne jako liczby całkowite (stopnie * 1e5):
   {"format": 3,
    "roads":  [{"c": [lat, lon, ...], "cum": [m, ...]}],          # geometria odcinków
    "tracks": [{"ev": [...],                                        # zdarzenia, zmienna długość:
@@ -70,16 +70,18 @@ FULLNESS_CLASSES = [  # (górna granica w %, kolor, etykieta)
 def _encode_events(events: list[tuple]) -> list:
     """[(t, rodzaj, ...)] z czasami bezwzględnymi -> zwięzła lista z różnicami czasu."""
     out: list = []
-    prev = 0
+    prev = 0.0
     for t, kind, *rest in events:
-        t = int(round(t))
+        # Zachowujemy czas symulacji z dokładnością sub-sekundową. Zaokrąglanie
+        # powodowało zlewanie postoju i ruszenia do jednego zdarzenia.
+        t = float(t)
         out.extend((t - prev, kind))
         prev = t
         if kind in (1, 3):
             out.extend((int(round(rest[0] * 1e5)), int(round(rest[1] * 1e5))))
         elif kind == 2:
             road, d0, d1, t1 = rest
-            out.extend((road, int(round(d0)), int(round(d1)), max(0, int(round(t1)) - t)))
+            out.extend((road, int(round(d0)), int(round(d1)), max(0.0, float(t1) - t)))
     return out
 
 
@@ -132,9 +134,6 @@ def trams_to_animation(trams) -> dict:
         fl: list = []
         tr: list = []
         for t, kind, a, b, c, d, status, delay, load, trip in tram.events:
-            t = round(t)
-            if ev and ev[-1][0] == t:
-                ev.pop()                      # po zaokrągleniu do sekundy liczy się ostatnie
             if kind == 2:
                 ev.append((t, 2, road_id(a), b, c, d))
             elif kind == 1:

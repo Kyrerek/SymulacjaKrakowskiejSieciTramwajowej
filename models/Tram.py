@@ -64,6 +64,8 @@ class Tram(Point):
         # 2 = jazda po odcinku (a=StopRoad, b=d0, c=d1, d=t1). `clock` ustawia TramMotion.
         self.clock = None
         self.events: list[list] = []
+        # Szczegóły oczekiwania na bloki toru i perony (diagnostyka symulacji).
+        self.wait_events: list[dict] = []
 
     @property
     def line(self) -> str:

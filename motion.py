@@ -16,9 +16,11 @@ PASS_LATERAL_M = 7.0     # maksymalna odległość w bok od osi toru (tolerancja
 PASS_MIN_DIR_COS = 0.6   # zgodność kierunku jazdy (ignoruje przystanki w przeciwną stronę)
 
 # Parametry łączenia współbieżnych bloków torowych między różnymi odcinkami (wspólne torowisko)
-TRACK_LATERAL_M = 7.0
-TRACK_LONGITUDINAL_M = TRAM_SPACING_M * 0.55
-TRACK_MIN_DIR_COS = 0.6
+# Bloki z różnych odnóg ronda nie mogą być łączone tylko dlatego, że ich
+# środki wypadają blisko siebie. Wymagamy wyraźnie zgodniejszego toru.
+TRACK_LATERAL_M = 4.0
+TRACK_LONGITUDINAL_M = TRAM_SPACING_M * 0.5
+TRACK_MIN_DIR_COS = 0.85
 
 _LAT_TO_M = 111_320.0
 _LON_TO_M = 111_320.0 * math.cos(math.radians(50.06))
@@ -162,7 +164,8 @@ class _TrackBlockGrid:
         uy: float,
         fallback_res: simpy.Resource,
         exclude: set[simpy.Resource] | None = None,
-    ) -> simpy.Resource:
+        after: _TrackCell | None = None,
+    ) -> tuple[simpy.Resource, _TrackCell]:
         gx, gy = self._bucket_key(x, y)
         best_cell: _TrackCell | None = None
         best_d2 = float("inf")
@@ -174,6 +177,13 @@ class _TrackBlockGrid:
                         continue
                     if (ux * cell.ux + uy * cell.uy) < TRACK_MIN_DIR_COS:
                         continue
+                    # Na jednej trasie kolejne bloki muszą mapować się w przód.
+                    # Bez tego dwa sąsiednie odcinki ronda mogły przypisać
+                    # zasoby w odwrotnej kolejności i utworzyć cykliczne czekanie.
+                    if after is not None:
+                        forward = (cell.x - after.x) * ux + (cell.y - after.y) * uy
+                        if forward < -1.0:
+                            continue
                     vx = x - cell.x
                     vy = y - cell.y
                     lateral = abs(-vx * cell.uy + vy * cell.ux)
@@ -188,11 +198,11 @@ class _TrackBlockGrid:
                         best_cell = cell
 
         if best_cell is not None:
-            return best_cell.resource
+            return best_cell.resource, best_cell
 
         cell = _TrackCell(x, y, ux, uy, fallback_res)
         self._buckets.setdefault((gx, gy), []).append(cell)
-        return fallback_res
+        return fallback_res, cell
 
 
 @dataclass(slots=True)
@@ -231,6 +241,7 @@ class TramMotion:
         for tram in trams:
             tram.clock = lambda: self.env.now
             tram.events = []
+            tram.wait_events = []
         if self.env.now >= max_time:
             return self.samples
 
@@ -272,16 +283,19 @@ class TramMotion:
                         )
                         merged_blocks: list[tuple[simpy.Resource, float]] = []
                         older_resources: set[simpy.Resource] = set()
+                        previous_cell: _TrackCell | None = None
                         prev_dist = 0.0
                         for res, dist in raw_blocks:
                             mid_dist = 0.5 * (prev_dist + dist) if dist > prev_dist + 1e-6 else dist
                             pose = _road_pose_at(road, mid_dist)
                             if pose is not None:
-                                shared_res = track_grid.get_or_create(
+                                shared_res, matched_cell = track_grid.get_or_create(
                                     *pose,
                                     fallback_res=res,
                                     exclude=older_resources,
+                                    after=previous_cell,
                                 )
+                                previous_cell = matched_cell
                             else:
                                 shared_res = res
 
@@ -455,11 +469,16 @@ class TramMotion:
                 if ev_type == "acquire_pass_stop":
                     idx, p_stop = payload
                     p_lock = p_stop.lock or p_stop.init_simpy(self.env)
+                    wait_record = None
                     if p_lock.count > 0:
                         pos = road.point_at_distance(current_dist) if road else current_stop
                         tram.set_static(pos, TramStatus.WAIT, road, current_dist)
+                        wait_record = self._begin_wait(
+                            tram, "pass_stop", road, current_dist, p_stop.id
+                        )
                     p_req = p_lock.request()
                     yield p_req
+                    self._end_wait(wait_record)
                     active_pass_reqs[idx] = (p_lock, p_req)
 
                 elif ev_type == "release_pass_stop":
@@ -474,9 +493,15 @@ class TramMotion:
                     if next_block.count > 0:
                         pos = road.point_at_distance(current_dist) if road else current_stop
                         tram.set_static(pos, TramStatus.WAIT, road, current_dist)
+                        wait_record = self._begin_wait(
+                            tram, "track_block", road, current_dist, id(next_block)
+                        )
+                    else:
+                        wait_record = None
 
                     next_req = next_block.request()
                     yield next_req
+                    self._end_wait(wait_record)
 
                     if block is not None:
                         block.release(block_req)
@@ -495,9 +520,15 @@ class TramMotion:
             if stop_lock.count > 0:
                 pos = road.point_at_distance(current_dist) if road else current_stop
                 tram.set_static(pos, TramStatus.WAIT, road, current_dist)
+                wait_record = self._begin_wait(
+                    tram, "destination_stop", road, current_dist, next_stop.id
+                )
+            else:
+                wait_record = None
 
             stop_req = stop_lock.request()
             yield stop_req
+            self._end_wait(wait_record)
 
             # Wjazd na peron docelowy i zwolnienie ostatniego bloku kolejki
             if block is not None:
@@ -525,6 +556,24 @@ class TramMotion:
                 p_lock.release(p_req)
             if block is not None and block_req is not None:
                 block.release(block_req)
+
+    def _begin_wait(self, tram: Tram, reason: str, road: StopRoad | None,
+                    distance: float, resource_id) -> dict:
+        """Zapisuje początek oczekiwania na zasób do diagnozowania zatorów."""
+        record = {
+            "start_s": float(self.env.now),
+            "end_s": None,
+            "reason": reason,
+            "road": (str(road.start.id), str(road.end.id)) if road else None,
+            "distance_m": float(distance),
+            "resource": str(resource_id),
+        }
+        tram.wait_events.append(record)
+        return record
+
+    def _end_wait(self, record: dict | None) -> None:
+        if record is not None:
+            record["end_s"] = float(self.env.now)
 
     def _sampler_process(self, trams: list[Tram]):
         while True:
