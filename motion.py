@@ -404,7 +404,10 @@ class TramMotion:
 
             for pos, (prev, nxt) in enumerate(zip(trip.stops, trip.stops[1:]), start=1):
                 tram.start_segment(pos - 1)
-                yield from self._travel_to(tram, prev.stop, nxt.stop, route_offset + pos)
+                yield from self._travel_to(
+                    tram, prev.stop, nxt.stop, route_offset + pos,
+                    scheduled_departure=nxt.departure,
+                )
                 tram.delay_s = (self.current_time - nxt.departure).total_seconds()
                 max_delay = max(max_delay, tram.delay_s)
             tram.completed_trips.append({
@@ -426,7 +429,14 @@ class TramMotion:
             at_stop = trip.stops[-1].stop
             route_offset += len(trip.stops)
 
-    def _travel_to(self, tram: Tram, current_stop: Stop, next_stop: Stop, next_route_pos: int):
+    def _travel_to(
+        self,
+        tram: Tram,
+        current_stop: Stop,
+        next_stop: Stop,
+        next_route_pos: int,
+        scheduled_departure: datetime | None = None,
+    ):
         """Przejazd odcinka z rezerwacją kolejnego bloku przed wjazdem w jego odcinek."""
         road = next((r for r in current_stop.roads if r.end.id == next_stop.id), None)
 
@@ -546,6 +556,11 @@ class TramMotion:
             # Wymiana pasażerów
             tram.set_static(next_stop, TramStatus.DWEL)
             yield self.env.timeout(tram.dwell_delay(self.current_time, next_stop))
+
+            # Po obsłudze przystanku nie odjeżdżamy przed rozkładową godziną.
+            # Rezerwacja peronu pozostaje aktywna przez cały czas oczekiwania.
+            if scheduled_departure is not None:
+                yield from self._wait_until(scheduled_departure)
 
             # Odjazd
             next_stop.release()
