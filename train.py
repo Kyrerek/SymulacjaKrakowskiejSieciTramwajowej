@@ -6,7 +6,7 @@ import pandas as pd
 import realtime_data as rt_proc
 
 VP_DIR = Path("data/GTFS_KRK_RT_T/vehicle_positions_new")
-SNAPSHOT_DIR = Path("data/GTFS_KRK_RT_T/old_static_gtfs")
+SNAPSHOT_DIR = Path("data/GTFS_KRK_RT_T/old_static_gtfs_new")
 MODEL_PATH = Path("data/trained_samplers.json")
 
 archives = sorted(VP_DIR.glob("*.tar.gz"))

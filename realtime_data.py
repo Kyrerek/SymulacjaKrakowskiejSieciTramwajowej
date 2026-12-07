@@ -278,7 +278,10 @@ def _detect_terminal_arrivals(
     vp_t["service_date"] = assign_service_date(vp_t, static)
 
     # Czas odjazdu z poprzedniego przystanku jako dolne ograniczenie okna poszukiwań.
-    prev_deps = ev.set_index(["service_date", "trip_id", "vehicle_id", "stop_sequence"])["departure_ts"]
+    # Gdy RT zgłasza różne przystanki dla jednej sekwencji, użyj najpóźniejszego odjazdu.
+    prev_deps = ev.groupby(
+        ["service_date", "trip_id", "vehicle_id", "stop_sequence"], sort=False
+    )["departure_ts"].max()
     stops_ll: dict[str, tuple[float, float]] = {}
     if static.stops is not None and not static.stops.empty:
         stops_ll = {
